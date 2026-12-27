@@ -9,17 +9,28 @@ use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\Array_;
 use PhpParser\Node\Expr\List_;
+use PhpParser\Node\Expr\NullsafePropertyFetch;
+use PhpParser\Node\Expr\PropertyFetch;
+use PhpParser\Node\Expr\StaticPropertyFetch;
 use PhpParser\Node\Expr\Variable;
+use PhpParser\Node\Name;
 use PhpParser\Node\Scalar\String_;
 use PhpParser\Node\Stmt\Foreach_;
 use PHPStan\Analyser\Scope;
 use PHPStan\Node\Printer\ExprPrinter;
+use PHPStan\Reflection\ClassReflection;
 use PHPStan\Rules\IdentifierRuleError;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleErrorBuilder;
+use PHPStan\Type\TypeCombinator;
 
 /**
- * Reports a variable variable, whose name an expression gives at run time, which PHPStan can't follow.
+ * Reports a variable variable or a variable property name, which an expression gives at run time,
+ * so PHPStan can't follow it to a declaration:
+ *
+ * ```php
+ * $$name; ${'row' . $i}; $order->$field; $order?->$field; $order->{'total'}; Order::$$name;
+ * ```
  *
  * @implements Rule<Node>
  */
@@ -47,23 +58,48 @@ final readonly class NoVariableVariablesRule implements Rule
             );
         }
 
-        if (!$node instanceof Variable || !$node->name instanceof Expr) {
+        // PHPStan analyses `$o?->$name` as `$o->$name` too, a node it marks as virtual, which would report it twice.
+        if (!$node instanceof Expr || $node->getAttribute('virtualNullsafePropertyFetch') === true) {
             return [];
         }
 
-        return [$this->error($node, $node->name, $scope->isInExpressionAssign($node), $scope)];
+        $name = self::name($node);
+
+        return $name === null
+            ? []
+            : [$this->error($node, $name, $scope->isInExpressionAssign($node), $scope)];
     }
 
     /**
-     * The variable variables a foreach loop's key or value target writes, itself or by destructuring,
-     * each paired with the expression that gives its name
+     * The expression that gives $expr its variable or property name, where $expr is a variable variable or a
+     * variable property name
+     */
+    private static function name(Expr $expr): ?Expr
+    {
+        $isNamedAccess = $expr instanceof Variable
+            || $expr instanceof PropertyFetch
+            || $expr instanceof NullsafePropertyFetch
+            || $expr instanceof StaticPropertyFetch;
+
+        return $isNamedAccess && $expr->name instanceof Expr ? $expr->name : null;
+    }
+
+    /**
+     * The variable variables and variable property names a foreach loop's key or value target writes, itself or
+     * by destructuring, each paired with the expression that gives its name
      *
-     * @return list<array{Variable, Expr}>
+     * @return list<array{Expr, Expr}>
      */
     private static function targets(?Expr $target): array
     {
-        if ($target instanceof Variable) {
-            return $target->name instanceof Expr ? [[$target, $target->name]] : [];
+        if ($target === null) {
+            return [];
+        }
+
+        $name = self::name($target);
+
+        if ($name !== null) {
+            return [[$target, $name]];
         }
 
         if (!$target instanceof List_ && !$target instanceof Array_) {
@@ -79,68 +115,225 @@ final readonly class NoVariableVariablesRule implements Rule
         return $targets;
     }
 
-    private function error(Variable $variable, Expr $name, bool $written, Scope $scope): IdentifierRuleError
+    private function error(Expr $access, Expr $name, bool $written, Scope $scope): IdentifierRuleError
     {
+        $class = self::classReflection($access, $scope);
+
         return RuleErrorBuilder::message(sprintf(
-            '`%s` %s a variable whose name %s, which PHPStan can\'t follow.',
-            $this->variableVariable($name),
+            '`%s` %s %s whose name %s, which PHPStan can\'t follow.',
+            $this->code($access, $this->member($name, self::isNamedAfterDollar($access))),
             $written ? 'writes' : 'reads',
-            $this->nameSource($name),
+            self::noun($access, $class),
+            $name instanceof Variable
+                ? sprintf('`%s` holds', $this->exprPrinter->printExpr($name))
+                : sprintf('the expression `%s` gives', $this->exprPrinter->printExpr($name)),
         ))
             ->identifier('variable.variable')
-            ->line($variable->getStartLine())
-            ->tip($this->tip($name, $scope))
+            ->line($access->getStartLine())
+            ->tip($this->tip($access, $name, $class, $written, $scope))
             ->build();
     }
 
     /**
-     * What gives a variable variable its name, to follow "whose name": "`$name` holds", or "the expression `…` gives"
+     * What $access reaches: "a variable", "a property of `Order`", "a static property"
      */
-    private function nameSource(Expr $name): string
+    private static function noun(Expr $access, ?ClassReflection $class): string
     {
-        return $name instanceof Variable
-            ? sprintf('`%s` holds', $this->exprPrinter->printExpr($name))
-            : sprintf('the expression `%s` gives', $this->exprPrinter->printExpr($name));
-    }
-
-    private function tip(Expr $name, Scope $scope): string
-    {
-        $identifier = self::identifier($name, $scope);
-
-        if ($identifier === null) {
-            return sprintf('Keep the values in an array keyed by name (`$values[%s]`).', $this->exprPrinter->printExpr($name));
+        if ($access instanceof Variable) {
+            return 'a variable';
         }
 
-        return $name instanceof String_
-            ? sprintf('Write `$%s`, naming the variable directly.', $identifier)
-            : sprintf('Write `$%s`: `%s` always holds `\'%s\'`.', $identifier, $this->exprPrinter->printExpr($name), $identifier);
+        $noun = $access instanceof StaticPropertyFetch ? 'a static property' : 'a property';
+
+        return $class === null ? $noun : sprintf('%s of `%s`', $noun, $class->getDisplayName());
+    }
+
+    private function tip(Expr $access, Expr $name, ?ClassReflection $class, bool $written, Scope $scope): string
+    {
+        $printedName = $this->exprPrinter->printExpr($name);
+        $arrayTip = sprintf('keep the values in an array keyed by name (`$values[%s]`)', $printedName);
+        $names = self::identifiers($name, $scope, $access instanceof Variable);
+
+        if (count($names) === 1) {
+            $direct = $this->code($access, (self::isNamedAfterDollar($access) ? '$' : '') . $names[0]);
+
+            return $name instanceof String_
+                ? sprintf('Write `%s`, naming the %s directly.', $direct, $access instanceof Variable ? 'variable' : 'property')
+                : sprintf('Write `%s`: `%s` always holds `\'%s\'`.', $direct, $printedName, $names[0]);
+        }
+
+        if ($access instanceof Variable) {
+            return ucfirst($arrayTip) . '.';
+        }
+
+        $verb = $written ? 'assign' : 'read';
+
+        if (count($names) > 1) {
+            return $written
+                ? 'Assign each property by its name in a `match` with no default arm.'
+                : sprintf('Read each property by its name in a `match` with no default arm: %s.', $this->match($access, $printedName, $names));
+        }
+
+        if ($class === null) {
+            return sprintf('If `%s` names a declared property, %s each by its name in a `match` with no default arm. If it names data, %s.', $printedName, $verb, $arrayTip);
+        }
+
+        $declared = self::declaredProperties($class, $access instanceof StaticPropertyFetch, $written, $scope);
+
+        if ($declared === []) {
+            return sprintf(
+                '`%s` declares %s, so %s.',
+                $class->getDisplayName(),
+                self::declaresAny($class, $access instanceof StaticPropertyFetch) ? sprintf('no property this code can %s', $written ? 'write' : 'read') : 'no properties',
+                $arrayTip,
+            );
+        }
+
+        return sprintf(
+            'If `%s` names one of `%s`\'s declared properties (%s), %s each by its name in a `match` with no default arm%s. If it names data, %s.',
+            $printedName,
+            $class->getDisplayName(),
+            implode(', ', array_map(static fn (string $property): string => sprintf('`$%s`', $property), $declared)),
+            $verb,
+            $written ? '' : ': ' . $this->match($access, $printedName, $declared),
+            $arrayTip,
+        );
     }
 
     /**
-     * The one name $name always gives, where it is one PHP lets code write directly
+     * A match on $printedName that reads each of $properties by its name: `match ($field) { 'id' => $order->id }`
+     *
+     * @param list<string> $properties
      */
-    private static function identifier(Expr $name, Scope $scope): ?string
+    private function match(Expr $access, string $printedName, array $properties): string
     {
-        $names = $scope->getType($name)->getConstantStrings();
+        $arms = array_map(
+            fn (string $property): string => sprintf(
+                '\'%s\' => %s',
+                $property,
+                $this->code($access, (self::isNamedAfterDollar($access) ? '$' : '') . $property),
+            ),
+            $properties,
+        );
 
-        if (count($names) !== 1) {
-            return null;
-        }
-
-        $value = $names[0]->getValue();
-
-        return preg_match('/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$/', $value) === 1 && $value !== 'this'
-            ? $value
-            : null;
+        return sprintf('`match (%s) { %s }`', $printedName, implode(', ', $arms));
     }
 
     /**
-     * The code of a variable variable named by $name, as it is usually written: `$$name`, or `${expr}`
+     * The code of $access with $member in place of its name: for `$order->$field`, `$order->` then $member
      */
-    private function variableVariable(Expr $name): string
+    private function code(Expr $access, string $member): string
     {
-        return $name instanceof Variable
-            ? '$' . $this->exprPrinter->printExpr($name)
-            : '${' . $this->exprPrinter->printExpr($name) . '}';
+        return match (true) {
+            $access instanceof PropertyFetch => $this->exprPrinter->printExpr($access->var) . '->' . $member,
+            $access instanceof NullsafePropertyFetch => $this->exprPrinter->printExpr($access->var) . '?->' . $member,
+            $access instanceof StaticPropertyFetch => $this->className($access) . '::' . $member,
+            default => $member,
+        };
+    }
+
+    /**
+     * How the name $name is written after `$`, `->` or `::`: `$$name` and `${'row' . $i}` for a variable or a
+     * static property, `$name` and `{'total'}` after `->`
+     */
+    private function member(Expr $name, bool $afterDollar): string
+    {
+        if ($name instanceof Variable) {
+            return ($afterDollar ? '$' : '') . $this->exprPrinter->printExpr($name);
+        }
+
+        return ($afterDollar ? '$' : '') . '{' . $this->exprPrinter->printExpr($name) . '}';
+    }
+
+    /**
+     * Whether code writes $access's name after a `$`, as for a variable or a static property
+     */
+    private static function isNamedAfterDollar(Expr $access): bool
+    {
+        return $access instanceof Variable || $access instanceof StaticPropertyFetch;
+    }
+
+    private function className(StaticPropertyFetch $access): string
+    {
+        if (!$access->class instanceof Name) {
+            return $this->exprPrinter->printExpr($access->class);
+        }
+
+        $originalName = $access->class->getAttribute('originalName');
+
+        return ($originalName instanceof Name ? $originalName : $access->class)->toString();
+    }
+
+    /**
+     * The one class whose property $access reaches, where PHPStan knows it
+     */
+    private static function classReflection(Expr $access, Scope $scope): ?ClassReflection
+    {
+        $type = match (true) {
+            $access instanceof PropertyFetch => $scope->getType($access->var),
+            $access instanceof NullsafePropertyFetch => TypeCombinator::removeNull($scope->getType($access->var)),
+            $access instanceof StaticPropertyFetch => $access->class instanceof Name
+                ? $scope->resolveTypeByName($access->class)
+                : $scope->getType($access->class)->getObjectTypeOrClassStringObjectType(),
+            default => null,
+        };
+
+        $classes = $type?->getObjectClassReflections() ?? [];
+
+        return count($classes) === 1 ? $classes[0] : null;
+    }
+
+    /**
+     * The names $name can give, where it gives only names PHP lets code write directly; otherwise none
+     *
+     * @return list<string>
+     */
+    private static function identifiers(Expr $name, Scope $scope, bool $ofVariable): array
+    {
+        $names = [];
+
+        foreach ($scope->getType($name)->getConstantStrings() as $constant) {
+            $value = $constant->getValue();
+
+            if (preg_match('/^[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$/', $value) !== 1 || ($ofVariable && $value === 'this')) {
+                return [];
+            }
+
+            $names[] = $value;
+        }
+
+        return $names;
+    }
+
+    /**
+     * The names of $class's declared properties, static or not, that code in $scope can read, or write
+     *
+     * @return list<string>
+     */
+    private static function declaredProperties(ClassReflection $class, bool $static, bool $written, Scope $scope): array
+    {
+        $names = [];
+
+        foreach ($class->getNativeReflection()->getProperties() as $property) {
+            $reflection = $class->getNativeProperty($property->getName());
+            $reachable = $written ? $scope->canWriteProperty($reflection) : $scope->canReadProperty($reflection);
+
+            if ($property->isStatic() === $static && $reachable) {
+                $names[] = $property->getName();
+            }
+        }
+
+        return $names;
+    }
+
+    private static function declaresAny(ClassReflection $class, bool $static): bool
+    {
+        foreach ($class->getNativeReflection()->getProperties() as $property) {
+            if ($property->isStatic() === $static) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
