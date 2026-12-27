@@ -152,6 +152,11 @@ class NoVariableVariablesRuleTest extends RuleTestCase
         ]);
     }
 
+    public function test_variables_and_properties_named_in_the_code_are_allowed(): void
+    {
+        $this->analyse([__DIR__ . '/data/named-in-code.php'], []);
+    }
+
     #[Override]
     protected function getRule(): Rule
     {
