@@ -39,6 +39,32 @@ class NoVariableVariablesRuleTest extends RuleTestCase
         ]);
     }
 
+    public function test_a_variable_variable_named_by_an_expression_names_the_expression(): void
+    {
+        $this->analyse([__DIR__ . '/data/named-by-expression.php'], [
+            [
+                '`${\'row\' . $i}` reads a variable whose name the expression `\'row\' . $i` gives, which PHPStan can\'t follow.',
+                15,
+                'Keep the values in an array keyed by name (`$values[\'row\' . $i]`).',
+            ],
+            [
+                '`${\'total\'}` reads a variable whose name the expression `\'total\'` gives, which PHPStan can\'t follow.',
+                15,
+                'Write `$total`, naming the variable directly.',
+            ],
+            [
+                '`$$field` reads a variable whose name `$field` holds, which PHPStan can\'t follow.',
+                15,
+                'Write `$total`: `$field` always holds `\'total\'`.',
+            ],
+            [
+                '`$$key` reads a variable whose name `$key` holds, which PHPStan can\'t follow.',
+                15,
+                'Keep the values in an array keyed by name (`$values[$key]`).',
+            ],
+        ]);
+    }
+
     #[Override]
     protected function getRule(): Rule
     {
