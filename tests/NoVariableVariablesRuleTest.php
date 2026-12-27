@@ -124,6 +124,34 @@ class NoVariableVariablesRuleTest extends RuleTestCase
         ]);
     }
 
+    public function test_a_variable_static_property_name_is_reported_naming_the_class_and_its_static_properties(): void
+    {
+        $counter = 'IanFlanagan\\PhpstanRules\\NoVariableVariables\\Tests\\data\\VariableStaticPropertyName\\Counter';
+
+        $this->analyse([__DIR__ . '/data/variable-static-property-name.php'], [
+            [
+                "`\$this->\$name` writes a property of `{$counter}` whose name `\$name` holds, which PHPStan can't follow.",
+                23,
+                "If `\$name` names one of `{$counter}`'s declared properties (`\$total`), assign each by its name in a `match` with no default arm. If it names data, keep the values in an array keyed by name (`\$values[\$name]`).",
+            ],
+            [
+                "`Counter::\$\$name` reads a static property of `{$counter}` whose name `\$name` holds, which PHPStan can't follow.",
+                26,
+                "If `\$name` names one of `{$counter}`'s declared static properties (`\$hits`, `\$misses`), read each by its name in a `match` with no default arm: `match (\$name) { 'hits' => Counter::\$hits, 'misses' => Counter::\$misses }`. If it names data, keep the values in an array keyed by name (`\$values[\$name]`).",
+            ],
+            [
+                "`\$class::\$\$name` reads a static property of `{$counter}` whose name `\$name` holds, which PHPStan can't follow.",
+                26,
+                "If `\$name` names one of `{$counter}`'s declared static properties (`\$hits`, `\$misses`), read each by its name in a `match` with no default arm: `match (\$name) { 'hits' => \$class::\$hits, 'misses' => \$class::\$misses }`. If it names data, keep the values in an array keyed by name (`\$values[\$name]`).",
+            ],
+            [
+                "`self::\${'hits'}` reads a static property of `{$counter}` whose name the expression `'hits'` gives, which PHPStan can't follow.",
+                26,
+                'Write `self::$hits`, naming the static property directly.',
+            ],
+        ]);
+    }
+
     #[Override]
     protected function getRule(): Rule
     {

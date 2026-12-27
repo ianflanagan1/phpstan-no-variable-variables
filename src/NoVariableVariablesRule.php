@@ -153,12 +153,18 @@ final readonly class NoVariableVariablesRule implements Rule
         $printedName = $this->exprPrinter->printExpr($name);
         $arrayTip = sprintf('keep the values in an array keyed by name (`$values[%s]`)', $printedName);
         $names = self::identifiers($name, $scope, $access instanceof Variable);
+        $static = $access instanceof StaticPropertyFetch;
+        $noun = match (true) {
+            $access instanceof Variable => 'variable',
+            $static => 'static property',
+            default => 'property',
+        };
 
         if (count($names) === 1) {
             $direct = $this->code($access, (self::isNamedAfterDollar($access) ? '$' : '') . $names[0]);
 
             return $name instanceof String_
-                ? sprintf('Write `%s`, naming the %s directly.', $direct, $access instanceof Variable ? 'variable' : 'property')
+                ? sprintf('Write `%s`, naming the %s directly.', $direct, $noun)
                 : sprintf('Write `%s`: `%s` always holds `\'%s\'`.', $direct, $printedName, $names[0]);
         }
 
@@ -170,29 +176,30 @@ final readonly class NoVariableVariablesRule implements Rule
 
         if (count($names) > 1) {
             return $written
-                ? 'Assign each property by its name in a `match` with no default arm.'
-                : sprintf('Read each property by its name in a `match` with no default arm: %s.', $this->match($access, $printedName, $names));
+                ? sprintf('Assign each %s by its name in a `match` with no default arm.', $noun)
+                : sprintf('Read each %s by its name in a `match` with no default arm: %s.', $noun, $this->match($access, $printedName, $names));
         }
 
         if ($class === null) {
-            return sprintf('If `%s` names a declared property, %s each by its name in a `match` with no default arm. If it names data, %s.', $printedName, $verb, $arrayTip);
+            return sprintf('If `%s` names a declared %s, %s each by its name in a `match` with no default arm. If it names data, %s.', $printedName, $noun, $verb, $arrayTip);
         }
 
-        $declared = self::declaredProperties($class, $access instanceof StaticPropertyFetch, $written, $scope);
+        $declared = self::declaredProperties($class, $static, $written, $scope);
 
         if ($declared === []) {
             return sprintf(
                 '`%s` declares %s, so %s.',
                 $class->getDisplayName(),
-                self::declaresAny($class, $access instanceof StaticPropertyFetch) ? sprintf('no property this code can %s', $written ? 'write' : 'read') : 'no properties',
+                self::declaresAny($class, $static) ? sprintf('no %s this code can %s', $noun, $written ? 'write' : 'read') : sprintf('no %s', $static ? 'static properties' : 'properties'),
                 $arrayTip,
             );
         }
 
         return sprintf(
-            'If `%s` names one of `%s`\'s declared properties (%s), %s each by its name in a `match` with no default arm%s. If it names data, %s.',
+            'If `%s` names one of `%s`\'s declared %s (%s), %s each by its name in a `match` with no default arm%s. If it names data, %s.',
             $printedName,
             $class->getDisplayName(),
+            $static ? 'static properties' : 'properties',
             implode(', ', array_map(static fn (string $property): string => sprintf('`$%s`', $property), $declared)),
             $verb,
             $written ? '' : ': ' . $this->match($access, $printedName, $declared),
