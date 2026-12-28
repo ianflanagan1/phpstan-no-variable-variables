@@ -5,7 +5,7 @@
 /.gitignore export-ignore
 /phpstan.neon export-ignore
 /phpunit.xml export-ignore
-/pint.json export-ignore
+/.php-cs-fixer.php export-ignore
 /.githooks export-ignore
 /.config/agent-worktrees.toml export-ignore
 /.envrc export-ignore
